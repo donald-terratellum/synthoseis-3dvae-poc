@@ -147,6 +147,58 @@ model.eval()
 
 ---
 
+## 6. Commands: Training, Resume, Evaluation, and TensorBoard
+
+Make sure you are on the `experiment/3d-nvae-seismic` branch inside `synthoseis-3dvae-poc` before running these commands.
+
+### Training (Run 1 Configuration)
+`scripts/train_3d_nvae.py` requires `--authorize-training` as an explicit gate. To reproduce Run 1 (or launch a new run with a new `--output-dir` / `--seed`):
+
+```bash
+uv run python scripts/train_3d_nvae.py \
+  --source-manifest /Volumes/CrucialX9/3dvae-poc_checkpoints/3d-nvae-20261127-run1-manifests/source_manifest.json \
+  --validation-manifest /Volumes/CrucialX9/3dvae-poc_checkpoints/3d-nvae-20261127-run1-manifests/validation_manifest.json \
+  --output-dir /Volumes/CrucialX9/3dvae-poc_checkpoints/3d-nvae-20261127-run1 \
+  --device mps \
+  --epochs 100 \
+  --samples-per-epoch 1024 \
+  --batch-size 1 \
+  --learning-rate 5e-4 \
+  --lr-warmup-epochs 5 \
+  --lr-warmup-start-lr 1e-6 \
+  --grad-clip-norm 1.0 \
+  --padding-mode reflect \
+  --beta 0.001 \
+  --kl-warmup-epochs 10 \
+  --lpips-weight 0.1 \
+  --seed 20261127 \
+  --image-every 1 \
+  --validation-cohort-sha256 e9b0cc5ffc1c48b9087bbf920e2d95c825c185e9366961be6f257844ddda227d \
+  --authorize-training
+```
+
+- **Resuming**: pass `--resume /path/to/run/latest.pt` with the identical manifest and training config flags to resume from the last completed epoch boundary.
+- **Note**: `--learning-rate` defaults to `2.5e-3` in the CLI, so explicitly pass `--learning-rate 5e-4` to match Run 1.
+
+### TensorBoard
+To inspect training curves, per-group KL, and side-by-side center-X/center-Y reconstruction plots:
+
+```bash
+uv run tensorboard --logdir /Volumes/CrucialX9/3dvae-poc_checkpoints/3d-nvae-20261127-run1/tensorboard
+```
+
+### Validation Evaluation
+```bash
+uv run python scripts/evaluate_3d_nvae.py \
+  --source-manifest /Volumes/CrucialX9/3dvae-poc_checkpoints/3d-nvae-20261127-run1-manifests/source_manifest.json \
+  --validation-manifest /Volumes/CrucialX9/3dvae-poc_checkpoints/3d-nvae-20261127-run1-manifests/validation_manifest.json \
+  --checkpoint /Volumes/CrucialX9/3dvae-poc_checkpoints/3d-nvae-20261127-run1/best.pt \
+  --amplitude-boundary /Volumes/CrucialX9/3dvae-poc_checkpoints/3d-nvae-20261127-run1-manifests/amplitude_boundary.json \
+  --output-json /Volumes/CrucialX9/3dvae-poc_checkpoints/3d-nvae-20261127-run1/validation_report.json
+```
+
+---
+
 ## Footnote: Matched P0b Reference Comparison
 
 On the same 75-patch frozen validation cohort (identical corrupted inputs, clean targets, and shared input-derived scales; deterministic posterior-mean decoding for both models; P0b checkpoint `checkpoints/geoaware_p0b_r2_seed20260926_r2/vae_best.pt`, SHA-256 `090e6f14e9f68941b468a7189e22a7c2dfc41de8571efa7e9ccff5273c5f439b`), 3D NVAE Run 1 (`best.pt`, epoch 97) outperformed P0b on **25/25 validation sources**: pooled normalized MAE `0.064896` vs `0.133002` (**-51.2%**), extrema `0.064006` vs `0.118959` (**-46.2%**), Poisson `0.072636` vs `0.157486` (**-53.9%**), dense `0.058047` vs `0.122560` (**-52.6%**), first-8 depth MAE `0.072303` vs `0.147375`, last-8 depth MAE `0.069131` vs `0.137023`, and bottom-quartile MAE `0.058537` vs `0.089454`. Note that this matched clean-target evaluation compares full systems trained under different data/input protocols rather than an isolated architecture-only control, and real-data + independent-seed confirmation remain separate future steps.
