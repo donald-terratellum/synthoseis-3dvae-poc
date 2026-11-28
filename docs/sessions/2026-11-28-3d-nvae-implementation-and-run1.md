@@ -86,7 +86,7 @@ All four hierarchical latent groups remained active throughout training with no 
 ### Frozen Validation Evaluation (`best.pt`, Epoch 97)
 Evaluated with `scripts/evaluate_3d_nvae.py` across all **75 frozen validation patches** (25 validation sources × 3 input modes = `4,915,200` voxels) using deterministic conditional-mean rollout and the frozen validation amplitude boundary (`bottom_quartile_target_abs_boundary = 0.090987`):
 
-| Cohort / Mode | Samples | Norm MAE | Norm RMSE | Orig MAE | Orig RMSE | First-8 Depth MAE | Interior Depth MAE | Last-8 Depth MAE | Bottom-Quartile MAE | Near-Zero Pred Frac (`|x|<=0.05`) |
+| Cohort / Mode | Samples | Norm MAE | Norm RMSE | Orig MAE | Orig RMSE | First-8 Depth MAE | Interior Depth MAE | Last-8 Depth MAE | Bottom-Quartile MAE | Near-Zero Pred Frac (`abs <= 0.05`) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | **Pooled (all modes)** | **75** | **0.064896** | **0.097557** | **15.6826** | **27.4846** | **0.072303** | **0.062956** | **0.069131** | **0.058537** | **0.1457** |
 | Dense (+ trace dropout) | 25 | 0.058047 | 0.088358 | 12.6563 | 20.8352 | 0.063133 | 0.056749 | 0.060746 | 0.055595 | 0.1367 |
@@ -196,6 +196,41 @@ uv run python scripts/evaluate_3d_nvae.py \
   --amplitude-boundary /Volumes/CrucialX9/3dvae-poc_checkpoints/3d-nvae-20261127-run1-manifests/amplitude_boundary.json \
   --output-json /Volumes/CrucialX9/3dvae-poc_checkpoints/3d-nvae-20261127-run1/validation_report.json
 ```
+
+---
+
+## 7. Downstream Use: Encoder-Only `mu` Latents, Cloud Compression, and Segmentation Fine-Tuning
+
+### Can the encoder be separated and `mu` used as a compressed patch proxy?
+**Yes.** Because `HierarchicalNVAE3D` has **no deterministic encoder-to-decoder U-Net skip connections**, all information from the input seismic patch enters the generative decoder strictly through the four hierarchical latent tensors:
+- **Coarse scale (`4x4x8`)**: `mu_0`, `mu_1` — each `(8, 4, 4, 8)` (`2,048` floats total).
+- **Mid scale (`8x8x16`)**: `mu_2`, `mu_3` — each `(8, 8, 8, 16)` (`16,384` floats total).
+
+Key practical details for local encoding → cloud transfer:
+- **Compression ratio**: An input patch has `32 x 32 x 64 = 65,536` floats (`256 KiB` FP32 / `128 KiB` FP16). Sending all four `mu` tensors is `18,432` floats (**3.56x compression**: `72 KiB` FP32 / `36 KiB` FP16) and preserves full reconstruction fidelity.
+- **Which `mu` tensors to keep**: In Run 1, the mid-scale groups (`group 2` KL ≈ `25,295`, `group 3` KL ≈ `24,069`) carry vastly more spatial information than the coarse groups (`group 0` KL ≈ `706`, `group 1` KL ≈ `290`). For fine-grained spatial tasks like fault, onlap, or channel segmentation, **retain all 4 `mu` tensors** rather than only `mu_0` (`1,024` floats, 64x compression).
+- **Important NVAE boundary nuance**: In `HierarchicalNVAE3D`, `mu_1`, `mu_2`, and `mu_3` are *conditional* posterior means computed sequentially using the top-down `state`. Therefore, local encoding requires running the encoder **plus** the top-down latent-inference path (`coarse_seed`, `coarse_latents`, `coarse_to_mid`, `mid_latents`) in `mode="mean"`. Once `(mu_0, mu_1, mu_2, mu_3)` are saved, decoding them back into a `32x32x64` volume uses **only** `(mu_0, mu_1, mu_2, mu_3)` and the decoder-side modules (`coarse_seed`, `latent_projections`, `state_updates`, `coarse_to_mid`, `decoder_up1`, `decoder_up2`, `output_head`) — the input seismic patch and `encoder_*` weights are no longer needed.
+
+### Parity Test Requirement (Before Splitting Local Encode / Cloud Decode)
+`src/nvae3d.py` currently exposes `forward(inputs, mode="mean"|"sample")` and `decode_prior()`, not separate `encode()` / `decode_from_latents()` methods. **Yes — before relying on split local-encode / cloud-decode workflows, add those two methods and run a parity test** verifying that:
+1. `recon_full = model(x, mode="mean").reconstruction`
+2. `mus = model.encode(x, mode="mean")` → `recon_split = model.decode_from_latents(mus)`
+3. `torch.allclose(recon_full, recon_split, atol=1e-6)` passes on real and synthetic patches using `best.pt`.
+
+This guarantees zero drift between full-model inference and decoupled encoder/decoder execution.
+
+### Fine-Tuning Patterns for Segmentation (Faults, Onlap Surfaces, Channels)
+When adapting `best.pt` to supervised 3D segmentation (with updated label arrays, segmentation losses such as BCEWithLogits/Focal + Dice, and patch sampling that oversamples patches containing the target geological feature):
+
+1. **Full-model fine-tuning**:
+   - Replace `output_head` (`Conv3d(16, 1, kernel_size=1)`) with a segmentation head (`Conv3d(16, num_classes, kernel_size=1)` or a small multi-layer head).
+   - Initialize the new head with small random weights (or zero weights for a single final `1x1x1` conv; avoid all-zero weights on multi-layer heads, which block gradients). For rare features like faults, initializing the final bias to `log(p / (1 - p))` prevents early all-background collapse.
+   - Load all matching pretrained weights from `best.pt` and unfreeze the entire model (typically with a lower LR on pretrained layers than on the new head).
+2. **Frozen-encoder / decoder-only fine-tuning**:
+   - Freeze `encoder_stem`, `encoder_down1..3`, and the posterior heads (or precompute and cache `(mu_0, mu_1, mu_2, mu_3)` offline with `torch.no_grad()`).
+   - Replace and re-initialize `output_head` as above, and update only the decoder-side weights (`decoder_up1`, `decoder_up2`, `output_head`, and optionally `latent_projections` / `state_updates` / `coarse_to_mid` if decoding from cached `mu` tensors).
+3. **Cloud downstream model on precomputed `mu` tensors**:
+   - Compute `(mu_0, mu_1, mu_2, mu_3)` locally on `best.pt` in `mode="mean"` (and optionally save in FP16 after checking numerical parity), transfer the compressed `mu` tensors to the cloud, and feed them into either the pretrained decoder backbone or a larger cloud segmentation/foundation architecture.
 
 ---
 
