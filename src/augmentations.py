@@ -153,18 +153,26 @@ def apply_vertical_warp_to_cube(cube, target_indices):
     return flat_out.reshape(cube.shape)
 
 
-def keep_trace_extrema_only(x):
+def create_trace_extrema_mask(x):
+    """Return a boolean mask retaining local peaks and troughs along the last axis."""
     # Keep only local peak/trough samples along each trace (z axis).
     if x.shape[-1] < 3:
-        return np.zeros_like(x)
+        return np.zeros(x.shape, dtype=bool)
 
     left = x[:, :, :-2]
     mid = x[:, :, 1:-1]
     right = x[:, :, 2:]
     extrema_mask = ((mid > left) & (mid > right)) | ((mid < left) & (mid < right))
 
+    mask = np.zeros(x.shape, dtype=bool)
+    mask[:, :, 1:-1] = extrema_mask
+    return mask
+
+
+def keep_trace_extrema_only(x):
+    extrema_mask = create_trace_extrema_mask(x)
     out = np.zeros_like(x)
-    out[:, :, 1:-1][extrema_mask] = x[:, :, 1:-1][extrema_mask]
+    out[extrema_mask] = x[extrema_mask]
     return out
 
 
@@ -182,7 +190,8 @@ def _flat_to_xyz(flat_idx, ny, nz):
     return x, y, z
 
 
-def _build_sparse_indices_poisson_like(shape, target_count, radius_scale):
+def _build_sparse_indices_poisson_like(shape, target_count, radius_scale, rng=None):
+    random_source = np.random if rng is None else rng
     nx, ny, nz = (int(shape[0]), int(shape[1]), int(shape[2]))
     nvox = int(nx * ny * nz)
     if target_count >= nvox:
@@ -196,7 +205,7 @@ def _build_sparse_indices_poisson_like(shape, target_count, radius_scale):
     buckets = {}
     selected = []
     selected_mask = np.zeros(nvox, dtype=bool)
-    candidate_stream = np.random.permutation(nvox)
+    candidate_stream = random_source.permutation(nvox)
     checks = 0
 
     for flat_idx in candidate_stream:
@@ -240,16 +249,40 @@ def _build_sparse_indices_poisson_like(shape, target_count, radius_scale):
 
     if len(selected) < target_count:
         remaining = np.flatnonzero(~selected_mask)
-        np.random.shuffle(remaining)
+        random_source.shuffle(remaining)
         needed = target_count - len(selected)
         selected.extend(int(v) for v in remaining[:needed])
 
     return np.asarray(selected[:target_count], dtype=np.int64)
 
 
-def _build_sparse_indices_uniform_threshold(shape, keep_fraction):
-    probs = np.random.uniform(0.0, 1.0, tuple(int(v) for v in shape))
+def _build_sparse_indices_uniform_threshold(shape, keep_fraction, rng=None):
+    random_source = np.random if rng is None else rng
+    probs = random_source.uniform(0.0, 1.0, tuple(int(v) for v in shape))
     return np.flatnonzero((probs <= float(keep_fraction)).reshape(-1)).astype(np.int64, copy=False)
+
+
+def create_sparse_keep_mask(shape, keep_fraction, poisson_radius_scale=0.85, rng=None):
+    """Create a reproducible Poisson-disc voxel mask with an exact target count."""
+    shape = tuple(int(value) for value in shape)
+    if len(shape) != 3 or any(value <= 0 for value in shape):
+        raise ValueError("shape must contain three positive dimensions.")
+    keep_fraction = float(keep_fraction)
+    if not 0.0 < keep_fraction <= 1.0:
+        raise ValueError("keep_fraction must be in (0, 1].")
+    if float(poisson_radius_scale) <= 0.0:
+        raise ValueError("poisson_radius_scale must be positive.")
+    nvox = int(np.prod(shape))
+    target_count = int(np.clip(np.rint(keep_fraction * nvox), 1, nvox))
+    selected = _build_sparse_indices_poisson_like(
+        shape,
+        target_count,
+        float(poisson_radius_scale),
+        rng=rng,
+    )
+    mask = np.zeros(nvox, dtype=bool)
+    mask[selected] = True
+    return mask.reshape(shape)
 
 
 def apply_input_random_sparse_keep(
@@ -258,19 +291,30 @@ def apply_input_random_sparse_keep(
     fraction_max=0.30,
     method='random',
     poisson_radius_scale=0.85,
+    rng=None,
 ):
+    random_source = np.random if rng is None else rng
     nx, ny, nz = (int(x.shape[0]), int(x.shape[1]), int(x.shape[2]))
     nvox = int(nx * ny * nz)
-    keep_fraction = float(sample_sparse_keep_fraction(fraction_min, fraction_max))
+    if float(fraction_min) == float(fraction_max):
+        keep_fraction = float(fraction_min)
+    else:
+        keep_fraction = float(random_source.uniform(float(fraction_min), float(fraction_max)))
+    keep_fraction = float(np.clip(keep_fraction, 0.0, 1.0))
     target_count = int(np.clip(np.rint(keep_fraction * nvox), 1, nvox))
 
     selected_method = method
     if selected_method == 'random':
-        selected_method = 'poisson' if np.random.random() < 0.5 else 'uniform'
+        selected_method = 'poisson' if random_source.random() < 0.5 else 'uniform'
     if selected_method == 'poisson':
-        selected = _build_sparse_indices_poisson_like((nx, ny, nz), target_count, poisson_radius_scale)
+        selected = _build_sparse_indices_poisson_like(
+            (nx, ny, nz),
+            target_count,
+            poisson_radius_scale,
+            rng=rng,
+        )
     elif selected_method == 'uniform':
-        selected = _build_sparse_indices_uniform_threshold((nx, ny, nz), keep_fraction)
+        selected = _build_sparse_indices_uniform_threshold((nx, ny, nz), keep_fraction, rng=rng)
     else:
         raise ValueError("method must be one of: 'random', 'poisson', 'uniform'.")
 
@@ -290,9 +334,10 @@ def _parity_indices(length, parity):
     return idx
 
 
-def apply_input_decimate_trilinear(x, parity=None):
+def apply_input_decimate_trilinear(x, parity=None, rng=None):
     nx, ny, nz = (int(x.shape[0]), int(x.shape[1]), int(x.shape[2]))
-    p = int(np.random.randint(0, 2)) if parity is None else int(parity)
+    random_source = np.random if rng is None else rng
+    p = int(random_source.randint(0, 2) if rng is None else random_source.integers(0, 2)) if parity is None else int(parity)
     if p not in (0, 1):
         raise ValueError('parity must be 0 or 1 when provided.')
 

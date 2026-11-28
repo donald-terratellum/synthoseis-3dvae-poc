@@ -5,6 +5,10 @@ This component covers:
 1. Seismic patch data preparation.
 2. 3D VAE training and checkpointing.
 
+The separate, opt-in hierarchical reconstruction experiment is documented in
+[3D NVAE-inspired reconstruction](3d_nvae_reconstruction.md). It does not
+change the production VAE or tokenizer defaults.
+
 ## Scope
 
 - Build training zarr patch datasets from seismic cubes.
